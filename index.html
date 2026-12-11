@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pitch Tuner</title>
+<meta name="description" content="A free browser-based chromatic and instrument tuner. Runs entirely on your device.">
+<style>
+  :root {
+    --bg: #101214; --panel: #1a1d21; --ink: #e8ecef; --muted: #8a949c;
+    --accent: #4fd1a5; --warn: #f2b84b; --bad: #ef6a6a; --line: #2c3238;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f4f6f7; --panel: #ffffff; --ink: #1d2327; --muted: #5d6870; --line: #d9dfe3; --accent: #13875f; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink);
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; justify-content: center; padding: 24px 16px;
+  }
+  main { width: 100%; max-width: 520px; }
+  h1 { font-size: 1.1rem; font-weight: 600; margin: 0 0 16px; letter-spacing: .02em; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+  canvas { width: 100%; height: auto; display: block; }
+  .readout { text-align: center; margin-top: 8px; }
+  .note { font-size: 4.5rem; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+  .meta { color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 6px; }
+  .cents { font-size: 1.1rem; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .in-tune { color: var(--accent); }
+  .sharp, .flat { color: var(--warn); }
+  .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 18px; }
+  label { display: flex; flex-direction: column; gap: 6px; font-size: .85rem; color: var(--muted); }
+  select, input[type=number] {
+    font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 9px 10px;
+  }
+  button {
+    font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 0;
+    border-radius: 10px; padding: 12px 16px; cursor: pointer; width: 100%;
+  }
+  button.secondary { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .strings { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 16px; }
+  .strings button { padding: 10px 8px; font-size: .95rem; }
+  .strings button.active { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .strings button.done { background: var(--accent); }
+  .status { min-height: 1.4em; color: var(--muted); font-size: .9rem; margin-top: 12px; text-align: center; }
+  .status.error { color: var(--bad); }
+  footer { color: var(--muted); font-size: .8rem; text-align: center; margin-top: 16px; }
+  footer a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pitch Tuner</h1>
+  <section class="panel">
+    <canvas id="meter" width="560" height="200" aria-label="Tuning meter" role="img"></canvas>
+    <div class="readout">
+      <div class="note" id="note">–</div>
+      <div class="meta" id="freq">Press Start and play a note</div>
+      <div class="cents" id="cents">&nbsp;</div>
+    </div>
+
+    <div class="controls">
+      <label>Instrument
+        <select id="instrument"></select>
+      </label>
+      <label>Reference A4 (Hz)
+        <input id="a4" type="number" min="410" max="470" step="0.5" value="440">
+      </label>
+    </div>
+
+    <div class="strings" id="strings"></div>
+
+    <div class="controls" style="margin-top:18px">
+      <button id="toggle">Start</button>
+      <button id="tone" class="secondary" disabled>Play reference</button>
+    </div>
+    <div class="status" id="status"></div>
+  </section>
+  <footer>Audio is processed in your browser and never uploaded. Microphone access requires HTTPS or localhost.</footer>
+</main>
+
+<script src="tuner-core.js"></script>
+<script>
+(function () {
+  "use strict";
+  const Core = window.TunerCore;
+  const FFT_SIZE = 4096;          // ~93 ms at 44.1 kHz: enough for low bass notes
+  const HISTORY = 5;              // readings to median-smooth over
+  const SETTINGS_KEY = "pitch-tuner-settings";
+
+  const $ = (id) => document.getElementById(id);
+  const els = {
+    meter: $("meter"), note: $("note"), freq: $("freq"), cents: $("cents"),
+    instrument: $("instrument"), a4: $("a4"), strings: $("strings"),
+    toggle: $("toggle"), tone: $("tone"), status: $("status"),
+  };
+  const ctx2d = els.meter.getContext("2d");
+
+  let audioCtx = null, analyser = null, stream = null, buf = null, rafId = null;
+  let recent = [];
+  let lastDetected = null;     // { freq, note, string }
+  let toneOsc = null, toneGain = null;
+
+  // ---------- settings ----------
+  function loadSettings() {
+    try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (e) { return {}; }
+  }
+  function saveSettings() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+        instrument: els.instrument.value, a4: getA4(),
+      }));
+    } catch (e) { /* storage may be unavailable; ignore */ }
+  }
+  function getA4() {
+    const v = parseFloat(els.a4.value);
+    return isFinite(v) && v >= 410 && v <= 470 ? v : 440;
+  }
+
+  // ---------- UI setup ----------
+  function buildInstrumentMenu() {
+    for (const [key, info] of Object.entries(Core.INSTRUMENTS)) {
+      const opt = document.createElement("option");
+      opt.value = key; opt.textContent = info.label;
+      els.instrument.appendChild(opt);
+    }
+  }
+
+  function buildStringButtons() {
+    els.strings.innerHTML = "";
+    const info = Core.INSTRUMENTS[els.instrument.value];
+    if (!info.strings) return;
+    info.strings.forEach((midi) => {
+      const n = Core.freqToNote(Core.midiToFreq(midi, getA4()), getA4());
+      const b = document.createElement("button");
+      b.className = "secondary";
+      b.textContent = n.label;
+      b.dataset.midi = midi;
+      b.setAttribute("aria-label", "Play reference " + n.label);
+      b.addEventListener("click", () => playReference(Core.midiToFreq(midi, getA4())));
+      els.strings.appendChild(b);
+    });
+  }
+
+  // ---------- meter drawing ----------
+  function drawMeter(cents, active) {
+    const c = ctx2d, w = els.meter.width, h = els.meter.height;
+    const css = getComputedStyle(document.body);
+    const ink = css.getPropertyValue("--ink").trim() || "#e8ecef";
+    const muted = css.getPropertyValue("--muted").trim() || "#8a949c";
+    const accent = css.getPropertyValue("--accent").trim() || "#4fd1a5";
+    const line = css.getPropertyValue("--line").trim() || "#2c3238";
+    c.clearRect(0, 0, w, h);
+
+    const cx = w / 2, baseY = h - 12, radius = h * 0.9;
+    // Needle angle from vertical: -50 cents = far left, +50 cents = far right.
+    const angleFor = (ct) => Math.PI / 2 - (ct / 50) * (Math.PI / 3);
+    const pt = (a, r) => [cx + Math.cos(a) * r, baseY - Math.sin(a) * r];
+
+    // Scale arc.
+    c.lineWidth = 2; c.strokeStyle = line; c.beginPath();
+    for (let i = 0; i <= 40; i++) {
+      const [x, y] = pt(angleFor(-50 + (100 * i) / 40), radius);
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    }
+    c.stroke();
+
+    // Ticks and labels every 10 cents.
+    c.font = "12px system-ui, sans-serif"; c.textAlign = "center"; c.fillStyle = muted;
+    for (let ct = -50; ct <= 50; ct += 10) {
+      const a = angleFor(ct);
+      const major = ct % 25 === 0;
+      c.strokeStyle = muted; c.lineWidth = ct === 0 ? 2 : 1;
+      c.beginPath();
+      const [x1, y1] = pt(a, radius - 4);
+      const [x2, y2] = pt(a, radius - (major ? 18 : 11));
+      c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+      if (major) {
+        const [lx, ly] = pt(a, radius - 34);
+        c.fillText((ct > 0 ? "+" : "") + ct, lx, ly + 4);
+      }
+    }
+
+    // Needle.
+    if (active && cents !== null) {
+      const clamped = Math.max(-50, Math.min(50, cents));
+      const a = angleFor(clamped);
+      const inTune = Math.abs(cents) <= 5;
+      c.strokeStyle = inTune ? accent : (Math.abs(cents) <= 15 ? "#f2b84b" : "#ef6a6a");
+      c.lineWidth = 4; c.lineCap = "round";
+      c.beginPath();
+      c.moveTo(cx, baseY);
+      const [nx, ny] = pt(a, radius - 26);
+      c.lineTo(nx, ny);
+      c.stroke();
+    }
+    c.fillStyle = ink;
+    c.beginPath(); c.arc(cx, baseY, 6, 0, Math.PI * 2); c.fill();
+  }
+
+  // ---------- display ----------
+  function setStatus(msg, isError) {
+    els.status.textContent = msg || "";
+    els.status.classList.toggle("error", !!isError);
+  }
+
+  function showNoSignal() {
+    els.note.textContent = "–";
+    els.freq.textContent = "Listening…";
+    els.cents.innerHTML = "&nbsp;";
+    els.cents.className = "cents";
+    drawMeter(null, false);
+    markStrings(null);
+  }
+
+  function showReading(freq) {
+    const a4 = getA4();
+    const info = Core.INSTRUMENTS[els.instrument.value];
+    const n = Core.freqToNote(freq, a4);
+    const target = info.strings ? Core.nearestString(freq, a4, info.strings) : null;
+    const centsValue = target ? target.cents : n.cents;
+    const shownNote = target ? target.label : n.label;
+
+    els.note.textContent = shownNote;
+    els.freq.textContent = freq.toFixed(1) + " Hz";
+    const rounded = Math.round(centsValue);
+    const inTune = Math.abs(rounded) <= 3;
+    const sign = rounded > 0 ? "+" : "";
+    els.cents.textContent = inTune ? "In tune" : (sign + rounded + " cents " + (rounded > 0 ? "(sharp)" : "(flat)"));
+    els.cents.className = "cents " + (inTune ? "in-tune" : (rounded > 0 ? "sharp" : "flat"));
+    drawMeter(centsValue, true);
+    markStrings(target);
+    lastDetected = { freq, note: shownNote, string: target };
+  }
+
+  function markStrings(target) {
+    for (const b of els.strings.querySelectorAll("button")) {
+      const isTarget = target && Number(b.dataset.midi) === target.midi;
+      b.classList.toggle("active", !!isTarget);
+      b.classList.toggle("done", !!isTarget && Math.abs(target.cents) <= 3);
+      if (isTarget && Math.abs(target.cents) <= 3) b.classList.remove("secondary");
+      else if (!isTarget) b.classList.add("secondary");
+    }
+  }
+
+  // ---------- audio input ----------
+  async function start() {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+    } catch (err) {
+      setStatus("Microphone access was blocked. Allow it in your browser settings and try again.", true);
+      return;
+    }
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = FFT_SIZE;
+    source.connect(analyser);
+    buf = new Float32Array(FFT_SIZE);
+
+    els.toggle.textContent = "Stop";
+    els.tone.disabled = false;
+    setStatus("");
+    loop();
+  }
+
+  function stop() {
+    cancelAnimationFrame(rafId); rafId = null;
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (audioCtx) audioCtx.close();
+    stream = null; audioCtx = null; analyser = null; recent = [];
+    els.toggle.textContent = "Start";
+    els.tone.disabled = true;
+    stopReference();
+    els.note.textContent = "–";
+    els.freq.textContent = "Press Start and play a note";
+    els.cents.innerHTML = "&nbsp;";
+    els.cents.className = "cents";
+    drawMeter(null, false);
+    markStrings(null);
+  }
+
+  function loop() {
+    analyser.getFloatTimeDomainData(buf);
+    const freq = Core.detectPitch(buf, audioCtx.sampleRate, { minFreq: 40, maxFreq: 2000 });
+    if (freq) {
+      recent.push(freq);
+      if (recent.length > HISTORY) recent.shift();
+      showReading(Core.median(recent));
+    } else {
+      recent = [];
+      showNoSignal();
+    }
+    rafId = requestAnimationFrame(loop);
+  }
+
+  // ---------- reference tone ----------
+  function playReference(freq) {
+    if (!audioCtx) {
+      // Tone works without the mic: create a short-lived context on demand.
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    stopReference();
+    toneOsc = audioCtx.createOscillator();
+    toneGain = audioCtx.createGain();
+    toneOsc.type = "sine";
+    toneOsc.frequency.value = freq;
+    toneGain.gain.setValueAtTime(0, audioCtx.currentTime);
+    toneGain.gain.linearRampToValueAtTime(0.2, audioCtx.currentTime + 0.05);
+    toneGain.gain.setValueAtTime(0.2, audioCtx.currentTime + 1.6);
+    toneGain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 2.0);
+    toneOsc.connect(toneGain).connect(audioCtx.destination);
+    toneOsc.start();
+    toneOsc.stop(audioCtx.currentTime + 2.05);
+    toneOsc.onended = () => { toneOsc = null; toneGain = null; };
+  }
+  function stopReference() {
+    if (toneOsc) { try { toneOsc.stop(); } catch (e) {} toneOsc = null; toneGain = null; }
+  }
+
+  // ---------- wiring ----------
+  buildInstrumentMenu();
+  const saved = loadSettings();
+  if (saved.instrument && Core.INSTRUMENTS[saved.instrument]) els.instrument.value = saved.instrument;
+  if (saved.a4) els.a4.value = saved.a4;
+  buildStringButtons();
+  drawMeter(null, false);
+
+  els.instrument.addEventListener("change", () => { buildStringButtons(); saveSettings(); });
+  els.a4.addEventListener("change", () => { buildStringButtons(); saveSettings(); });
+  els.toggle.addEventListener("click", () => { if (stream) stop(); else start(); });
+  els.tone.addEventListener("click", () => {
+    const a4 = getA4();
+    const info = Core.INSTRUMENTS[els.instrument.value];
+    // Play the detected note's target, or A4 when nothing is detected.
+    if (lastDetected && lastDetected.string) playReference(lastDetected.string.targetFreq);
+    else if (info.strings) playReference(Core.midiToFreq(info.strings[0], a4));
+    else playReference(a4);
+  });
+  window.addEventListener("beforeunload", () => { if (stream) stream.getTracks().forEach((t) => t.stop()); });
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus("This browser cannot access the microphone. Try a current Chrome, Edge, Firefox or Safari.", true);
+    els.toggle.disabled = true;
+  }
+})();
+</script>
+</body>
+</html>
